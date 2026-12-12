@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from glowfin.config import Config
+from glowfin.explore.diagrams import call_flow
 from glowfin.ingestion.embedder import CodeEmbedder
 from glowfin.ingestion.keywords import query_tokens
 from glowfin.retrieval.repomap import RepoMap
@@ -215,3 +216,51 @@ def test_haskell_index_links_named_functions(pipeline: IndexingPipeline, tmp_pat
     assert helper.chunk_id is not None
     assert render.chunk_id is not None
     assert helper.chunk_id in table.callees(render.chunk_id)
+
+
+def test_mixed_python_and_haskell_keep_call_edges_in_their_language(
+    pipeline: IndexingPipeline, tmp_path: Path
+) -> None:
+    repo = tmp_path / "mixed-demo"
+    repo.mkdir()
+    (repo / "Demo.hs").write_text(
+        "module Demo where\n"
+        "import qualified Data.Map as Map\n"
+        "shared_call value = value\n"
+        "insertWith table = table\n"
+        "callLocal table = insertWith table\n"
+        'callMap table = Map.insertWith (+) "key" 1 table\n'
+        "callPython value = python_only value\n",
+        encoding="utf-8",
+    )
+    (repo / "helpers.py").write_text(
+        "def shared_call(value):\n    return value\n\ndef python_only(value):\n    return value\n",
+        encoding="utf-8",
+    )
+    (repo / "runner.py").write_text(
+        "from helpers import shared_call\n\ndef run(value):\n    return shared_call(value)\n",
+        encoding="utf-8",
+    )
+
+    result = pipeline.index(repo, name="mixed-demo")
+    assert set(result.languages) == {"haskell", "python"}
+    table = SymbolStore(result.repo_id, pipeline.data_dir).load()
+    refs = {(r.file, r.qualifier, r.name): r for r in table.refs}
+    definitions = {(d.file, d.name): d for d in table.defs}
+
+    expected = {
+        ("runner.py", "", "shared_call"): definitions["helpers.py", "shared_call"],
+        ("Demo.hs", "", "insertWith"): definitions["Demo.hs", "insertWith"],
+        ("Demo.hs", "Map", "insertWith"): None,
+        ("Demo.hs", "", "python_only"): None,
+    }
+    assert {key: table.resolve(refs[key]) for key in expected} == expected
+
+    def callees(file: str, name: str) -> set[tuple[str, str]]:
+        diagram = call_flow(table, definitions[file, name], depth=1)
+        return {(node.file, node.name) for node in diagram.nodes if node.role == "callee"}
+
+    assert callees("runner.py", "run") == {("helpers.py", "shared_call")}
+    assert callees("Demo.hs", "callLocal") == {("Demo.hs", "insertWith")}
+    assert not callees("Demo.hs", "callMap")
+    assert not callees("Demo.hs", "callPython")
